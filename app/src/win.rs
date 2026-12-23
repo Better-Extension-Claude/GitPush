@@ -5,7 +5,7 @@
 //! Claude a bougé ou repasse devant. La fenêtre GitPush elle-même est un autre processus (`--modal`).
 
 use crate::data::Config;
-use claude_band::composer::Anchor;
+use crate::follow;
 use claude_band::window as band;
 use std::sync::{Arc, Mutex};
 use std::cell::RefCell;
@@ -13,7 +13,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, BOOL, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
 };
 use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -24,18 +24,17 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::{
-    CreateMutexW, GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION,
+    CreateMutexW, OpenProcess,
 };
 use windows_sys::Win32::UI::HiDpi::{GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DispatchMessageW, EnumWindows, FindWindowW,
-    GetClassNameW, GetCursorPos, GetMessageW, GetWindow, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
+    AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowW,
+    GetCursorPos, GetMessageW, GetWindowRect, IsIconic, IsWindow,
     IsWindowVisible, LoadCursorW, RegisterClassW, SetForegroundWindow, KillTimer, SetTimer, SetWindowPos, ShowWindow,
-    TranslateMessage, UpdateLayeredWindow, ASFW_ANY, GW_OWNER, IDC_HAND, MA_NOACTIVATE, MSG, SWP_NOACTIVATE, SWP_NOSIZE,
+    TranslateMessage, UpdateLayeredWindow, ASFW_ANY, IDC_HAND, MA_NOACTIVATE, MSG, SWP_NOACTIVATE, SWP_NOSIZE,
     SWP_NOZORDER, SW_RESTORE, ULW_ALPHA, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_RBUTTONDOWN,
     WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
@@ -43,14 +42,16 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 pub const BUTTON_TITLE: &str = "GitPush-bouton";
 pub const MODAL_TITLE: &str = "GitPush";
-/// Juste à droite de la liste des discussions, sous la barre de titre.
-pub const DEFAULT_OFFSET: (i32, i32) = (1, 44);
-/// Bord gauche de la discussion avant la première mesure (liste des discussions ouverte).
-const DEFAULT_PANE_DX: i32 = 299;
-/// La liste des discussions s'ouvre ou se ferme : bouton caché jusqu'à ce que tout soit immobile.
-const SETTLE: Duration = Duration::from_millis(400);
+/// Par défaut : contre le bord droit de la discussion (avant le panneau de droite, s'il y en a un), sous la barre de titre, à 5 px du bord droit et 5 px sous l'en-tête.
+const DEFAULT_MARGIN: f32 = 5.0;
+/// Bas de l'en-tête de Claude tant que la discussion n'est pas mesurée.
+const DEFAULT_HEADER: f32 = 44.0;
+/// Le suivi à la souris a lâché le bouton.
+const WM_FOLLOWED: u32 = band::WM_APP + 2;
+/// Le bouton glisse vers sa nouvelle place (panneau ouvert ou fermé) en ce temps.
+const ANIM_MS: f32 = 140.0;
 const TIMER_TICK: usize = 1;
-const TIMER_SETTLE: usize = 2;
+const TIMER_ANIM: usize = 2;
 /// claude-band a remesuré Claude et la zone de la discussion.
 const WM_ANCHOR: u32 = band::WM_APP + 1;
 
@@ -79,56 +80,9 @@ pub fn single_instance(name: &str) -> bool {
     }
 }
 
-fn text_of(hwnd: HWND, class: bool) -> String {
-    let mut buf = [0u16; 256];
-    let n = unsafe {
-        if class {
-            GetClassNameW(hwnd, buf.as_mut_ptr(), 256)
-        } else {
-            GetWindowTextW(hwnd, buf.as_mut_ptr(), 256)
-        }
-    };
-    String::from_utf16_lossy(&buf[..n.max(0) as usize])
-}
-
-fn exe_of(pid: u32) -> String {
-    unsafe {
-        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if h.is_null() {
-            return String::new();
-        }
-        let mut buf = [0u16; 520];
-        let mut len = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len);
-        CloseHandle(h);
-        if ok == 0 {
-            return String::new();
-        }
-        String::from_utf16_lossy(&buf[..len as usize]).to_lowercase()
-    }
-}
-
-unsafe extern "system" fn visit(hwnd: HWND, lparam: LPARAM) -> BOOL {
-    let found = &mut *(lparam as *mut HWND);
-    let mut pid = 0u32;
-    GetWindowThreadProcessId(hwnd, &mut pid);
-    if pid != GetCurrentProcessId()
-        && IsWindowVisible(hwnd) != 0
-        && GetWindow(hwnd, GW_OWNER).is_null()
-        && text_of(hwnd, false) == "Claude"
-        && text_of(hwnd, true) == "Chrome_WidgetWin_1"
-        && exe_of(pid).ends_with("\\claude.exe")
-    {
-        *found = hwnd;
-        return 0;
-    }
-    1
-}
-
+/// Fenêtre de Claude : détection du SDK (exe et classe, car le titre change selon la session).
 fn find_claude() -> HWND {
-    let mut found: HWND = std::ptr::null_mut();
-    unsafe { EnumWindows(Some(visit), &mut found as *mut HWND as LPARAM) };
-    found
+    claudeext::claude::window() as HWND
 }
 
 fn bounds(hwnd: HWND) -> Rect {
@@ -307,7 +261,8 @@ fn cursor() -> (i32, i32) {
 fn save_offset(offset: Option<(i32, i32)>) {
     // Relit la config : la fenêtre GitPush l'a peut-être modifiée entre-temps.
     let mut cfg = Config::load();
-    cfg.pane_offset = offset;
+    cfg.right_offset = offset;
+    cfg.pane_offset = None;
     cfg.offset = None;
     cfg.save();
 }
@@ -414,7 +369,8 @@ struct Overlay {
     accent: claudeext::theme::Rgb,
     /// Claude est déplacé ou redimensionné à la souris : bouton caché jusqu'au lâcher.
     is_moving: bool,
-    offset: (i32, i32),
+    /// Position choisie à la main : décalage depuis le bord droit de la discussion (None : défaut).
+    offset: Option<(i32, i32)>,
     scale: f32,
     is_hover: bool,
     is_pressed: bool,
@@ -426,13 +382,15 @@ struct Overlay {
     last_seen: Option<Instant>,
     last_search: Instant,
     /// Claude et la zone de la discussion, mesurés par claude-band.
-    anchor: Arc<Mutex<Anchor>>,
+    shared: Arc<Mutex<follow::Shared>>,
     /// Bord gauche de la discussion par rapport à Claude, à la dernière mesure.
-    pane_dx: Option<i32>,
+    layout: Option<follow::Layout>,
     /// Position d'avant 1.1.3 (par rapport à Claude), à convertir à la première mesure.
-    legacy: Option<(i32, i32)>,
-    /// Caché jusque-là : la liste des discussions vient de s'ouvrir ou de se fermer.
-    settle_until: Option<Instant>,
+    legacy: Option<((i32, i32), bool)>,
+    /// Glissement en cours : départ, arrivée, début (le bouton rejoint sa place en un instant).
+    anim: Option<((i32, i32), (i32, i32), Instant)>,
+    target: Option<(i32, i32)>,
+    last_rect: Option<Rect>,
 }
 
 /// Le bouton, pour la remise en ordre que claude-band appelle depuis son propre fil.
@@ -509,7 +467,7 @@ impl Overlay {
             }
             return;
         }
-        self.on_anchor();
+        self.read_layout();
         self.place();
         if !self.is_shown && !self.is_moving && self.can_show() {
             crate::debug("bouton : affiché");
@@ -548,48 +506,54 @@ impl Overlay {
         crate::debug(format!("bouton : accroché à {:?}", claude));
         self.is_moving = false;
         // Nouvelle fenêtre (Claude relancé) : sa mise en page est à mesurer à nouveau.
-        self.pane_dx = None;
-        self.settle_until = None;
+        self.layout = None;
+        self.anim = None;
+        self.target = None;
         self.started = Instant::now();
         self.claude = claude;
         self.watch.attach(claude, self.hwnd);
     }
 
-    /// Pas pendant que la liste des discussions s'ouvre ou se ferme, ni avant de savoir où
+    /// Pas avant de savoir où
     /// est la discussion (5 s au plus : Claude peut tarder à afficher la discussion).
     fn can_show(&self) -> bool {
-        let settling = self.settle_until.is_some_and(|t| Instant::now() < t);
-        !settling && (self.pane_dx.is_some() || self.started.elapsed() > Duration::from_secs(5))
+        self.layout.is_some() || self.started.elapsed() > Duration::from_secs(5)
     }
 
-    /// Dernière mesure de claude-band : le bord gauche de la discussion a-t-il bougé ?
-    /// Relue à chaque tick : la mesure peut arriver avant qu'on ait trouvé Claude (au
-    /// démarrage), et claude-band ne la renvoie que si elle change.
-    fn on_anchor(&mut self) {
-        let a = *self.anchor.lock().unwrap();
-        if self.claude.is_null() || a.claude != self.claude as isize {
+    /// Dernière mesure de la discussion (relue à chaque tick).
+    fn read_layout(&mut self) {
+        let l = self.shared.lock().unwrap().layout;
+        if self.claude.is_null() || l.claude != self.claude as isize {
             return;
         }
-        let Some(pane) = a.pane else { return };
-        let dx = pane.x - a.window.x;
-        if let Some(old) = self.legacy.take() {
-            self.offset = (old.0 - dx, old.1);
-            save_offset(Some(self.offset));
+        if let Some((old, from_pane)) = self.legacy.take() {
+            // Ancienne position (depuis la gauche) : même place, mais suivant le bord droit.
+            let abs_x = if from_pane { l.left + old.0 } else { old.0 };
+            let edge = bounds(self.claude).w - l.gap;
+            self.offset = Some((abs_x - edge, old.1));
+            save_offset(self.offset);
         }
-        if self.pane_dx.is_some_and(|d| d != dx) {
-            crate::debug(format!("bouton : la discussion commence à {dx} : caché le temps que tout s'arrête"));
-            self.settle_until = Some(Instant::now() + SETTLE);
-            unsafe { SetTimer(self.hwnd, TIMER_SETTLE, 100, None) };
-            if self.is_shown {
-                band::hide(self.hwnd);
-                self.is_shown = false;
-            }
-        }
-        self.pane_dx = Some(dx);
+        self.layout = Some(l);
+    }
+
+    /// Décalage du bouton depuis le bord droit de la discussion et le haut de Claude : celui
+    /// choisi à la main, sinon le défaut (contre ce bord et sous l'en-tête, à une marge).
+    fn effective_offset(&self) -> (i32, i32) {
+        self.offset.unwrap_or_else(|| {
+            let (w, _) = self.size();
+            let px = |v: f32| (v * self.scale).round() as i32;
+            let top = self.layout.map_or(px(DEFAULT_HEADER), |l| l.top);
+            (-(w + px(DEFAULT_MARGIN)), top + px(DEFAULT_MARGIN))
+        })
+    }
+
+    fn size(&self) -> (i32, i32) {
+        ((BUTTON_W * self.scale).round() as i32, (BUTTON_H * self.scale).round() as i32)
     }
 
     fn place(&mut self) {
-        if self.claude.is_null() || self.is_moving || unsafe { IsIconic(self.claude) } != 0 {
+        let following = follow::FOLLOWING.load(Ordering::SeqCst);
+        if self.claude.is_null() || self.is_moving || following || unsafe { IsIconic(self.claude) } != 0 {
             return;
         }
         let rect = bounds(self.claude);
@@ -598,21 +562,64 @@ impl Overlay {
             self.scale = scale;
             render(self.hwnd, scale, self.is_hover);
         }
-        let (w, h) = ((BUTTON_W * scale).round() as i32, (BUTTON_H * scale).round() as i32);
-        let left = self.pane_dx.unwrap_or(DEFAULT_PANE_DX);
-        let x = rect.x + (left + self.offset.0).clamp(0, (rect.w - w).max(0));
-        let y = rect.y + self.offset.1.clamp(0, (rect.h - h).max(0));
+        let (w, h) = self.size();
+        // Le panneau de droite garde sa largeur quand la fenêtre change : on part du bord droit.
+        let right = rect.w - self.layout.map_or((8.0 * scale).round() as i32, |l| l.gap);
+        let off = self.effective_offset();
+        let x = rect.x + (right + off.0).clamp(0, (rect.w - w).max(0));
+        let y = rect.y + off.1.clamp(0, (rect.h - h).max(0));
+        *follow::OFFSET.lock().unwrap() = Some((x - rect.x - right, y - rect.y));
         // Position seulement si elle change ; l'ordre des fenêtres, à part (`order`).
-        if self.pos != Some((x, y)) {
+        // Seule la mise en page change (panneau ouvert ou fermé) : le bouton glisse vers sa
+        // nouvelle place. Fenêtre déplacée, glisser en cours ou première pose : d'un coup.
+        let target = (x, y);
+        let layout_only = self.last_rect == Some(Rect { x: rect.x, y: rect.y, w: rect.w, h: rect.h })
+            && self.drag.is_none();
+        self.last_rect = Some(rect);
+        if self.target != Some(target) {
             crate::debug(format!("bouton : position ({x}, {y})"));
-            self.pos = Some((x, y));
-            unsafe { SetWindowPos(self.hwnd, std::ptr::null_mut(), x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER) };
+            self.target = Some(target);
+            match self.pos {
+                Some(from) if layout_only && self.is_shown => {
+                    self.anim = Some((from, target, Instant::now()));
+                    unsafe { SetTimer(self.hwnd, TIMER_ANIM, 8, None) };
+                }
+                _ => {
+                    self.anim = None;
+                    unsafe { KillTimer(self.hwnd, TIMER_ANIM) };
+                    self.move_to(target);
+                }
+            }
         }
         order_button(self.claude);
     }
 
+    fn move_to(&mut self, (x, y): (i32, i32)) {
+        self.pos = Some((x, y));
+        unsafe { SetWindowPos(self.hwnd, std::ptr::null_mut(), x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER) };
+    }
+
+    /// Un pas du glissement : départ → arrivée en `ANIM_MS`, rapide au début puis qui freine.
+    fn animate(&mut self) {
+        if follow::FOLLOWING.load(Ordering::SeqCst) {
+            return;
+        }
+        let Some((from, to, start)) = self.anim else {
+            unsafe { KillTimer(self.hwnd, TIMER_ANIM) };
+            return;
+        };
+        let t = (start.elapsed().as_secs_f32() * 1000.0 / ANIM_MS).min(1.0);
+        let e = 1.0 - (1.0 - t).powi(3);
+        let lerp = |a: i32, b: i32| a + ((b - a) as f32 * e).round() as i32;
+        self.move_to((lerp(from.0, to.0), lerp(from.1, to.1)));
+        if t >= 1.0 {
+            self.anim = None;
+            unsafe { KillTimer(self.hwnd, TIMER_ANIM) };
+        }
+    }
+
     fn reset(&mut self) {
-        self.offset = DEFAULT_OFFSET;
+        self.offset = None;
         save_offset(None);
         self.place();
     }
@@ -630,37 +637,33 @@ impl Overlay {
             x >= 0.0 && y >= 0.0 && x < BUTTON_W * self.scale && y < BUTTON_H * self.scale
         };
         match msg {
-            WM_TIMER if wparam == TIMER_SETTLE => {
-                if self.settle_until.map_or(true, |t| Instant::now() >= t) {
-                    unsafe { KillTimer(self.hwnd, TIMER_SETTLE) };
-                    self.settle_until = None;
-                    self.tick();
-                }
-            }
+            WM_TIMER if wparam == TIMER_ANIM => self.animate(),
             WM_TIMER => self.tick(),
             WM_ANCHOR => self.tick(),
+            // Fin d'un glisser suivi à la souris : on repart de la place où il a laissé le bouton.
+            WM_FOLLOWED => {
+                follow::FOLLOWING.store(false, Ordering::SeqCst);
+                let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+                unsafe { GetWindowRect(self.hwnd, &mut r) };
+                self.pos = Some((r.left, r.top));
+                self.target = None;
+                self.anim = None;
+                self.last_rect = None;
+                self.tick();
+            }
             // Claude bouge (0), est saisi à la souris (1), lâché (2), ou passe devant (3).
-            band::WM_CLAUDE_MOVED => match wparam {
-                1 => {
-                    crate::debug("bouton : Claude saisi");
-                    self.is_moving = true;
-                    if self.is_shown {
-                        band::hide(self.hwnd);
-                        self.is_shown = false;
-                    }
+            // Saisi ou lâché : le bouton le suit, sans disparaître (seul « réduit » le cache).
+            band::WM_CLAUDE_MOVED => {
+                if wparam == 1 || wparam == 2 {
+                    crate::debug(if wparam == 1 { "bouton : Claude saisi" } else { "bouton : Claude lâché" });
                 }
-                2 => {
-                    crate::debug("bouton : Claude lâché");
-                    self.is_moving = false;
-                    self.place();
-                    if unsafe { IsIconic(self.claude) } == 0 && self.can_show() {
-                        band::show(self.hwnd, self.claude);
-                        self.is_shown = true;
-                        order_button(self.claude);
-                    }
+                self.place();
+                if !self.is_shown && unsafe { IsIconic(self.claude) } == 0 && self.can_show() {
+                    band::show(self.hwnd, self.claude);
+                    self.is_shown = true;
+                    order_button(self.claude);
                 }
-                _ => self.place(),
-            },
+            }
             WM_MOUSEACTIVATE => return Some(MA_NOACTIVATE as LRESULT),
             WM_MOUSEMOVE => {
                 if !self.is_hover {
@@ -680,7 +683,7 @@ impl Overlay {
                         self.drag_moved = true;
                     }
                     if self.drag_moved {
-                        self.offset = (offset.0 + now.0 - start.0, offset.1 + now.1 - start.1);
+                        self.offset = Some((offset.0 + now.0 - start.0, offset.1 + now.1 - start.1));
                         self.place();
                     }
                 }
@@ -697,7 +700,7 @@ impl Overlay {
                 }
             }
             WM_RBUTTONDOWN => {
-                self.drag = Some((cursor(), self.offset));
+                self.drag = Some((cursor(), self.effective_offset()));
                 self.drag_moved = false;
                 unsafe { SetCapture(self.hwnd) };
             }
@@ -705,7 +708,7 @@ impl Overlay {
                 if self.drag.take().is_some() {
                     unsafe { ReleaseCapture() };
                     if self.drag_moved {
-                        save_offset(Some(self.offset));
+                        save_offset(self.offset);
                     } else {
                         // Clic droit sans bouger : retour à la place par défaut.
                         self.reset();
@@ -714,7 +717,7 @@ impl Overlay {
             }
             WM_CAPTURECHANGED => {
                 if self.drag.take().is_some() && self.drag_moved {
-                    save_offset(Some(self.offset));
+                    save_offset(self.offset);
                 }
             }
             // Fermeture demandée par une autre application : ignorée (le bouton vit avec Claude).
@@ -748,7 +751,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 }
 
 /// Le bouton : crée la fenêtre et tourne jusqu'à la fermeture de Claude.
-pub fn run_button(offset: Option<(i32, i32)>, legacy: Option<(i32, i32)>) {
+pub fn run_button(offset: Option<(i32, i32)>, legacy: Option<((i32, i32), bool)>) {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let instance = GetModuleHandleW(std::ptr::null());
@@ -799,7 +802,7 @@ pub fn run_button(offset: Option<(i32, i32)>, legacy: Option<(i32, i32)>) {
                 drag_moved: false,
                 accent: claudeext::theme::current().accent,
                 is_moving: false,
-                offset: offset.unwrap_or(DEFAULT_OFFSET),
+                offset,
                 scale: 1.0,
                 is_hover: false,
                 is_pressed: false,
@@ -809,10 +812,12 @@ pub fn run_button(offset: Option<(i32, i32)>, legacy: Option<(i32, i32)>) {
                 started: Instant::now(),
                 last_seen: None,
                 last_search: Instant::now() - Duration::from_secs(60),
-                anchor: claude_band::composer::track(hwnd as isize, WM_ANCHOR),
-                pane_dx: None,
+                shared: follow::start(hwnd as isize, WM_ANCHOR, WM_FOLLOWED),
+                layout: None,
                 legacy: if offset.is_none() { legacy } else { None },
-                settle_until: None,
+                anim: None,
+                target: None,
+                last_rect: None,
             })
         });
         SetTimer(hwnd, TIMER_TICK, 100, None);

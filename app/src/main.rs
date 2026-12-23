@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod data;
+mod follow;
 mod ui;
 mod win;
 
@@ -55,7 +56,7 @@ fn main() {
             return;
         }
         let cfg = data::Config::load();
-        win::run_button(cfg.pane_offset, cfg.offset);
+        win::run_button(cfg.right_offset, cfg.pane_offset.map(|o| (o, true)).or(cfg.offset.map(|o| (o, false))));
         return;
     }
     // Une ancienne fenêtre GitPush (avant 1.1) lance la version téléchargée avec

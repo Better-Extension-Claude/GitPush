@@ -30,6 +30,9 @@ pub struct Config {
     /// Position du bouton, en pixels : par rapport au bord gauche de la zone de la discussion
     /// (il suit la liste des discussions quand on l'ouvre ou la ferme) et au haut de Claude.
     pub pane_offset: Option<(i32, i32)>,
+    /// Position du bouton depuis 1.1.7 : décalage depuis le bord droit de la discussion
+    /// (suit le panneau de droite quand il s'ouvre ou se ferme).
+    pub right_offset: Option<(i32, i32)>,
     pub projects: HashMap<String, Project>,
     /// GitPush.exe installé par l'installateur intégré.
     pub install_path: Option<String>,
